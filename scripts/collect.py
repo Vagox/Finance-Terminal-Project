@@ -79,10 +79,13 @@ def parse_yahoo(txt):
             continue
         bars.append((datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d"),
                      q["high"][i] or c, q["low"][i] or c, c))
+    return build(bars, res.get("meta", {}).get("regularMarketPrice"))
+
+
+def build(bars, last=None):
     if len(bars) < 2:
         raise ValueError("série trop courte")
-    meta = res.get("meta", {})
-    last = meta.get("regularMarketPrice") or bars[-1][3]
+    last = last or bars[-1][3]
     prev = bars[-2][3]
     def perf(n):
         return round((last / bars[-1 - n][3] - 1) * 100, 2) if len(bars) > n else None
@@ -98,18 +101,59 @@ def parse_yahoo(txt):
     }
 
 
-def src_quotes():
-    def one(item):
-        group, sym, name = item
-        url = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=2y&interval=1d" % urllib.parse.quote(sym)
+STOOQ = {"^GSPC": "^spx", "^NDX": "^ndx", "^DJI": "^dji", "^FCHI": "^cac", "^GDAXI": "^dax", "^FTSE": "^ukx",
+         "^STOXX50E": "^sx5e", "^N225": "^nkx", "^HSI": "^hsi", "000001.SS": "^shc", "^KS11": "^kospi",
+         "^BSESN": "^snx", "^BVSP": "^bvp", "^VIX": "^vix", "DX-Y.NYB": "dx.f",
+         "EURUSD=X": "eurusd", "GBPUSD=X": "gbpusd", "JPY=X": "usdjpy", "CHF=X": "usdchf", "AUDUSD=X": "audusd",
+         "CAD=X": "usdcad", "NZDUSD=X": "nzdusd", "EURGBP=X": "eurgbp", "EURJPY=X": "eurjpy", "GBPJPY=X": "gbpjpy",
+         "CNY=X": "usdcny", "MXN=X": "usdmxn", "TRY=X": "usdtry",
+         "GC=F": "gc.f", "SI=F": "si.f", "PL=F": "pl.f", "HG=F": "hg.f", "BZ=F": "cb.f", "CL=F": "cl.f",
+         "NG=F": "ng.f", "ZW=F": "w.f", "ZC=F": "c.f", "ZS=F": "s.f", "KC=F": "kc.f", "CC=F": "cc.f",
+         "^TNX": "10usy.b", "^TYX": "30usy.b"}
+
+
+def parse_stooq(txt):
+    bars = []
+    for r in csv.DictReader(io.StringIO(txt)):
+        c = num(r.get("Close"))
+        if c is not None:
+            bars.append((r["Date"], num(r.get("High")) or c, num(r.get("Low")) or c, c))
+    return build(bars[-520:])
+
+
+def fetch_quote(sym):
+    last_err = None
+    for host in ("query1", "query2"):
+        url = "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=2y&interval=1d" % (host, urllib.parse.quote(sym))
         try:
-            return dict(parse_yahoo(get(url)), sym=sym, name=name, group=group)
+            return parse_yahoo(get(url, tries=1)), "yahoo"
+        except Exception as e:
+            last_err = e
+            time.sleep(1.5)
+    s = STOOQ.get(sym) or (sym.lower() + ".us" if sym.isalpha() else None)
+    if s:
+        start = (NOW - timedelta(days=760)).strftime("%Y%m%d")
+        url = "https://stooq.com/q/d/l/?s=%s&i=d&d1=%s&d2=%s" % (urllib.parse.quote(s), start, NOW.strftime("%Y%m%d"))
+        try:
+            return parse_stooq(get(url, tries=1)), "stooq"
+        except Exception as e:
+            last_err = e
+    raise last_err
+
+
+def src_quotes():
+    rows = []
+    items = [(g, s, n) for g, lst in SYMBOLS.items() for s, n in lst]
+    for group, sym, name in items:
+        try:
+            q, origin = fetch_quote(sym)
+            rows.append(dict(q, sym=sym, name=name, group=group, src=origin))
         except Exception as e:
             print("  cotation indisponible", sym, e, file=sys.stderr)
-            return None
-    items = [(g, s, n) for g, lst in SYMBOLS.items() for s, n in lst]
-    with ThreadPoolExecutor(4) as ex:
-        rows = [r for r in ex.map(one, items) if r]
+        time.sleep(0.7)
+    print("  cotations : %d/%d (stooq : %d)" % (len(rows), len(items), sum(r["src"] == "stooq" for r in rows)))
+    if False:
+        pass
     if len(rows) < len(items) // 2:
         raise RuntimeError("seulement %d/%d symboles" % (len(rows), len(items)))
     return rows
