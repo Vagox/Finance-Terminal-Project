@@ -101,60 +101,84 @@ def build(bars, last=None):
     }
 
 
-STOOQ = {"^GSPC": "^spx", "^NDX": "^ndx", "^DJI": "^dji", "^FCHI": "^cac", "^GDAXI": "^dax", "^FTSE": "^ukx",
-         "^STOXX50E": "^sx5e", "^N225": "^nkx", "^HSI": "^hsi", "000001.SS": "^shc", "^KS11": "^kospi",
-         "^BSESN": "^snx", "^BVSP": "^bvp", "^VIX": "^vix", "DX-Y.NYB": "dx.f",
-         "EURUSD=X": "eurusd", "GBPUSD=X": "gbpusd", "JPY=X": "usdjpy", "CHF=X": "usdchf", "AUDUSD=X": "audusd",
-         "CAD=X": "usdcad", "NZDUSD=X": "nzdusd", "EURGBP=X": "eurgbp", "EURJPY=X": "eurjpy", "GBPJPY=X": "gbpjpy",
-         "CNY=X": "usdcny", "MXN=X": "usdmxn", "TRY=X": "usdtry",
-         "GC=F": "gc.f", "SI=F": "si.f", "PL=F": "pl.f", "HG=F": "hg.f", "BZ=F": "cb.f", "CL=F": "cl.f",
-         "NG=F": "ng.f", "ZW=F": "w.f", "ZC=F": "c.f", "ZS=F": "s.f", "KC=F": "kc.f", "CC=F": "cc.f",
-         "^TNX": "10usy.b", "^TYX": "30usy.b"}
+FRED_Q = {"^GSPC": "SP500", "^NDX": "NASDAQ100", "^DJI": "DJIA", "^VIX": "VIXCLS", "^N225": "NIKKEI225",
+          "BZ=F": "DCOILBRENTEU", "CL=F": "DCOILWTICO", "NG=F": "DHHNGSP", "^TNX": "DGS10", "^TYX": "DGS30",
+          "DX-Y.NYB": "DTWEXBGS"}
+FX_Q = {"EURUSD=X": ("EUR", 1), "GBPUSD=X": ("GBP", 1), "AUDUSD=X": ("AUD", 1), "NZDUSD=X": ("NZD", 1),
+        "JPY=X": ("JPY", 0), "CHF=X": ("CHF", 0), "CAD=X": ("CAD", 0), "CNY=X": ("CNY", 0),
+        "MXN=X": ("MXN", 0), "TRY=X": ("TRY", 0)}
+CROSS = {"EURGBP=X": ("GBP", "EUR"), "EURJPY=X": ("JPY", "EUR"), "GBPJPY=X": ("JPY", "GBP")}
 
 
-def parse_stooq(txt):
-    bars = []
-    for r in csv.DictReader(io.StringIO(txt)):
-        c = num(r.get("Close"))
-        if c is not None:
-            bars.append((r["Date"], num(r.get("High")) or c, num(r.get("Low")) or c, c))
-    return build(bars[-520:])
+def bars_from_fred(sid):
+    start = (NOW - timedelta(days=760)).strftime("%Y-%m-%d")
+    rd = csv.reader(io.StringIO(get("https://fred.stlouisfed.org/graph/fredgraph.csv?id=%s&cosd=%s" % (sid, start))))
+    next(rd)
+    return [(d, num(v), num(v), num(v)) for d, v in rd if num(v) is not None]
 
 
-def fetch_quote(sym):
-    last_err = None
-    for host in ("query1", "query2"):
-        url = "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=2y&interval=1d" % (host, urllib.parse.quote(sym))
-        try:
-            return parse_yahoo(get(url, tries=1)), "yahoo"
-        except Exception as e:
-            last_err = e
-            time.sleep(1.5)
-    s = STOOQ.get(sym) or (sym.lower() + ".us" if sym.isalpha() else None)
-    if s:
-        start = (NOW - timedelta(days=760)).strftime("%Y%m%d")
-        url = "https://stooq.com/q/d/l/?s=%s&i=d&d1=%s&d2=%s" % (urllib.parse.quote(s), start, NOW.strftime("%Y%m%d"))
-        try:
-            return parse_stooq(get(url, tries=1)), "stooq"
-        except Exception as e:
-            last_err = e
-    raise last_err
+def frankfurter():
+    start = (NOW - timedelta(days=760)).strftime("%Y-%m-%d")
+    cur = "EUR,GBP,JPY,CHF,AUD,CAD,NZD,CNY,MXN,TRY"
+    j = json.loads(get("https://api.frankfurter.dev/v1/%s..?base=USD&symbols=%s" % (start, cur), timeout=45))
+    days = sorted(j["rates"].items())
+    out = {}
+    def ser(f):
+        bars = []
+        for d, r in days:
+            try:
+                v = f(r)
+                bars.append((d, v, v, v))
+            except (KeyError, ZeroDivisionError):
+                pass
+        return build(bars)
+    for sym, (c, inv) in FX_Q.items():
+        out[sym] = ser(lambda r, c=c, inv=inv: 1 / r[c] if inv else r[c])
+    for sym, (a, b) in CROSS.items():
+        out[sym] = ser(lambda r, a=a, b=b: r[a] / r[b])
+    return out
 
 
 def src_quotes():
-    rows = []
+    rows, got = [], {}
     items = [(g, s, n) for g, lst in SYMBOLS.items() for s, n in lst]
+    fails = 0
     for group, sym, name in items:
+        if fails >= 4:      # Yahoo refuse ce serveur : inutile d'insister
+            break
         try:
-            q, origin = fetch_quote(sym)
-            rows.append(dict(q, sym=sym, name=name, group=group, src=origin))
+            q = None
+            for host in ("query1", "query2"):
+                try:
+                    q = parse_yahoo(get("https://%s.finance.yahoo.com/v8/finance/chart/%s?range=2y&interval=1d"
+                                        % (host, urllib.parse.quote(sym)), tries=1))
+                    break
+                except Exception as e:
+                    err = e
+                    time.sleep(1)
+            if q is None:
+                raise err
+            rows.append(dict(q, sym=sym, name=name, group=group, src="yahoo")); got[sym] = 1; fails = 0
         except Exception as e:
-            print("  cotation indisponible", sym, e, file=sys.stderr)
+            fails += 1
+            print("  Yahoo indisponible", sym, e, file=sys.stderr)
         time.sleep(0.7)
-    print("  cotations : %d/%d (stooq : %d)" % (len(rows), len(items), sum(r["src"] == "stooq" for r in rows)))
-    if False:
-        pass
-    if len(rows) < len(items) // 2:
+    missing = [(g, s, n) for g, s, n in items if s not in got]
+    if missing:
+        print("  repli sur FRED / BCE pour %d actifs" % len(missing), file=sys.stderr)
+        try:
+            fx = frankfurter()
+        except Exception as e:
+            fx = {}
+            print("  Frankfurter", e, file=sys.stderr)
+        for group, sym, name in missing:
+            try:
+                q = fx[sym] if sym in fx else build(bars_from_fred(FRED_Q[sym]))
+                rows.append(dict(q, sym=sym, name=name, group=group, src="fred/bce"))
+            except Exception as e:
+                print("  cotation indisponible", sym, repr(e), file=sys.stderr)
+    print("  cotations : %d/%d" % (len(rows), len(items)))
+    if len(rows) < 5:
         raise RuntimeError("seulement %d/%d symboles" % (len(rows), len(items)))
     return rows
 
